@@ -21,6 +21,8 @@ services:
         sync: false
       - key: EXTERNAL_SCHEMES_API_URL
         sync: false
+      - key: EXTERNAL_SCHEMES_API_URLS
+        sync: false
       - key: ENABLE_SCHEME_SCHEDULER
         value: "true"
 
@@ -42,6 +44,8 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: EXTERNAL_SCHEMES_API_URL
+        sync: false
+      - key: EXTERNAL_SCHEMES_API_URLS
         sync: false
 
   # Next.js 14 Frontend

@@ -1,8 +1,9 @@
 """
 Async Scheme Sync Worker for Samriddhi.
-Fetches scheme updates via httpx from EXTERNAL_SCHEMES_API_URL (with built-in fallback feed),
-normalizes fields, computes SHA-256 source_hash to skip unchanged records, and performs
-PostgreSQL UPSERT (ON CONFLICT (scheme_code) DO UPDATE).
+Fetches scheme updates via httpx from EXTERNAL_SCHEMES_API_URLS / EXTERNAL_SCHEMES_API_URL
+(JSON APIs or RSS/Atom XML feeds, with built-in fallback feed), normalizes fields,
+computes SHA-256 source_hash to skip unchanged records, and performs PostgreSQL UPSERT
+(ON CONFLICT (scheme_code) DO UPDATE).
 """
 
 import asyncio
@@ -11,8 +12,10 @@ import json
 import logging
 import os
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -253,13 +256,91 @@ def _extract_scheme_list(payload: Any) -> List[Dict[str, Any]]:
     raise ValueError("Unsupported external schemes API payload shape; expected JSON array or {schemes|data|items} wrapper.")
 
 
+def _parse_feed_urls(api_url: Optional[str]) -> List[str]:
+    raw_multi = os.getenv("EXTERNAL_SCHEMES_API_URLS", "") or (settings.EXTERNAL_SCHEMES_API_URLS or "")
+    urls: List[str] = []
+
+    if raw_multi.strip():
+        for part in raw_multi.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+
+    if api_url and api_url.strip():
+        for part in api_url.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+
+    return urls
+
+
+def _extract_rss_or_atom_schemes(xml_text: str, feed_url: str) -> List[Dict[str, Any]]:
+    root = ET.fromstring(xml_text)
+    host = urlparse(feed_url).netloc or "rss_feed"
+    items: List[Dict[str, Any]] = []
+
+    # RSS 2.0 (<item>) and Atom (<entry>)
+    entries = (
+        root.findall(".//item")
+        or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+        or root.findall(".//entry")
+    )
+    for idx, elem in enumerate(entries):
+        def _text(*tags: str) -> str:
+            for tag in tags:
+                found = elem.find(tag)
+                if found is not None:
+                    if found.text and found.text.strip():
+                        return found.text.strip()
+                    href = found.attrib.get("href", "").strip()
+                    if href:
+                        return href
+            return ""
+
+        title = _text("title", "{http://www.w3.org/2005/Atom}title")
+        if not title:
+            continue
+        link = _text("link", "{http://www.w3.org/2005/Atom}link")
+        guid = _text("guid", "id", "{http://www.w3.org/2005/Atom}id") or link or f"{host}-{idx}"
+        desc = _text("description", "summary", "{http://www.w3.org/2005/Atom}summary")
+        pub_date = _text("pubDate", "updated", "{http://www.w3.org/2005/Atom}updated")
+
+        scheme_code = "RSS-" + hashlib.sha256(f"{host}:{guid}:{title}".encode("utf-8")).hexdigest()[:12].upper()
+        full_desc = f"{desc} (Published: {pub_date})".strip() if pub_date else desc
+        items.append({
+            "scheme_code": scheme_code,
+            "title": title,
+            "state": "ALL",
+            "caste_category": "ALL",
+            "sector": "MICRO",
+            "source_url": link or feed_url,
+            "description": full_desc,
+            "apex_corp": host[:64],
+            "status": "active",
+        })
+    return items
+
+
 async def fetch_external_schemes(api_url: str, timeout_seconds: float = 15.0) -> List[Dict[str, Any]]:
-    """Asynchronously fetches scheme JSON records from the configured external API URL."""
+    """Asynchronously fetches scheme records (JSON API or RSS/Atom XML) from an external URL."""
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
         response = await client.get(api_url)
         response.raise_for_status()
+        content_type = (response.headers.get("content-type") or "").lower()
+        body_text = response.text.lstrip()
+
+        if (
+            "xml" in content_type
+            or "rss" in content_type
+            or body_text.startswith("<?xml")
+            or body_text.startswith("<rss")
+            or body_text.startswith("<feed")
+        ):
+            return _extract_rss_or_atom_schemes(body_text, api_url)
+
         payload = response.json()
-    return _extract_scheme_list(payload)
+        return _extract_scheme_list(payload)
 
 
 def _upsert_batch(db: Session, batch: List[Dict[str, Any]], now_ts: datetime) -> None:
@@ -382,17 +463,30 @@ async def run_scheme_sync(
     configured_url = configured_url.strip() if isinstance(configured_url, str) and configured_url.strip() else None
     timeout_seconds = float(os.getenv("SYNC_TIMEOUT_SECONDS", settings.SYNC_TIMEOUT_SECONDS))
 
+    feed_urls = _parse_feed_urls(configured_url)
     source_label = "builtin_fallback_feed"
+    source_errors: List[str] = []
+
     try:
         if schemes_override is not None:
             source_label = "direct_override"
             raw_schemes = schemes_override
-        elif configured_url:
-            source_label = configured_url
-            try:
-                raw_schemes = await fetch_external_schemes(configured_url, timeout_seconds=timeout_seconds)
-            except (httpx.TimeoutException, httpx.HTTPError, ValueError, TypeError) as exc:
-                logger.error("External scheme sync failed for %s; preserving existing DB snapshot: %s", configured_url, exc)
+        elif feed_urls:
+            raw_schemes = []
+            successful_feeds: List[str] = []
+            for url in feed_urls:
+                try:
+                    fetched = await fetch_external_schemes(url, timeout_seconds=timeout_seconds)
+                    raw_schemes.extend(fetched)
+                    successful_feeds.append(url)
+                except (httpx.TimeoutException, httpx.HTTPError, ET.ParseError, ValueError, TypeError) as exc:
+                    logger.warning("Feed sync failed for %s: %s", url, exc)
+                    source_errors.append(f"{url}: {exc}")
+
+            if successful_feeds:
+                source_label = ",".join(successful_feeds)
+            else:
+                # All live feeds failed -> preserve existing DB snapshot without overwriting with stale mock
                 total_existing = 0
                 try:
                     total_existing = session.query(Scheme).count()
@@ -401,7 +495,7 @@ async def run_scheme_sync(
                 return {
                     "success": False,
                     "status": "error_preserved_snapshot",
-                    "source": configured_url,
+                    "source": ",".join(feed_urls),
                     "fetched": 0,
                     "inserted": 0,
                     "updated": 0,
@@ -409,13 +503,14 @@ async def run_scheme_sync(
                     "total_in_db": total_existing,
                     "snapshot_preserved": True,
                     "synced_at": now_iso,
-                    "error": str(exc),
+                    "error": " | ".join(source_errors),
                 }
         else:
             raw_schemes = get_mock_schemes_feed()
 
+        default_url = feed_urls[0] if feed_urls else DEFAULT_SOURCE_URL
         normalized_rows = [
-            normalize_scheme(item, default_source_url=configured_url or DEFAULT_SOURCE_URL)
+            normalize_scheme(item, default_source_url=default_url)
             for item in raw_schemes
         ]
         bind = session.get_bind()
@@ -443,7 +538,7 @@ async def run_scheme_sync(
             "total_in_db": stats["total_in_db"],
             "snapshot_preserved": True,
             "synced_at": now_iso,
-            "error": None,
+            "error": " | ".join(source_errors) if source_errors else None,
         }
     except SQLAlchemyError as exc:
         logger.error("Database error during scheme sync (%s): %s", source_label, exc)

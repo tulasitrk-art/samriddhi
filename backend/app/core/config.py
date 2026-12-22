@@ -18,6 +18,7 @@ class Settings(BaseSettings):
 
     # Dynamic Scheme Sync Configuration
     EXTERNAL_SCHEMES_API_URL: Optional[str] = os.getenv("EXTERNAL_SCHEMES_API_URL", None)
+    EXTERNAL_SCHEMES_API_URLS: Optional[str] = os.getenv("EXTERNAL_SCHEMES_API_URLS", None)
     ADMIN_SYNC_KEY: str = os.getenv("ADMIN_SYNC_KEY", "samriddhi_admin_sync_2026")
     SYNC_TIMEOUT_SECONDS: float = float(os.getenv("SYNC_TIMEOUT_SECONDS", "15.0"))
     ENABLE_SCHEME_SCHEDULER: bool = os.getenv("ENABLE_SCHEME_SCHEDULER", "true").lower() == "true"

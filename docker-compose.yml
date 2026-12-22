@@ -29,6 +29,7 @@ services:
       SECRET_KEY: nsfdc_secret_key_gov_india_prod_2026
       ADMIN_SYNC_KEY: samriddhi_admin_sync_2026
       EXTERNAL_SCHEMES_API_URL: ""
+      EXTERNAL_SCHEMES_API_URLS: ""
       ENABLE_SCHEME_SCHEDULER: "true"
       ENVIRONMENT: production
     ports:

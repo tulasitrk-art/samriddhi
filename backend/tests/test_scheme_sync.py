@@ -14,7 +14,13 @@ from app.main import app
 from app.models.scheme import Scheme
 from app.services.mock_schemes_feed import get_mock_schemes_feed
 from app.services.scheduler import IST_TIMEZONE, next_0200_ist_run
-from app.services.scheme_sync import normalize_scheme, run_scheme_sync
+from app.services.scheme_sync import (
+    _extract_rss_or_atom_schemes,
+    _parse_feed_urls,
+    fetch_external_schemes,
+    normalize_scheme,
+    run_scheme_sync,
+)
 
 
 @pytest.fixture()
@@ -270,3 +276,109 @@ def test_lifespan_calls_init_database_before_scheduler(monkeypatch):
         assert resp.status_code == 200
 
     assert call_order == ["init_database", "start_scheme_scheduler", "stop_scheme_scheduler"]
+
+
+def test_parse_feed_urls_combines_multi_and_legacy_urls(monkeypatch):
+    monkeypatch.setenv(
+        "EXTERNAL_SCHEMES_API_URLS",
+        " https://feed1.gov.in/schemes.json , https://feed2.gov.in/rss.xml , https://feed1.gov.in/schemes.json ",
+    )
+    urls = _parse_feed_urls("https://legacy.gov.in/api.json")
+    assert urls == [
+        "https://feed1.gov.in/schemes.json",
+        "https://feed2.gov.in/rss.xml",
+        "https://legacy.gov.in/api.json",
+    ]
+
+
+def test_extract_rss_and_atom_schemes_and_fetch_dispatch():
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>MoSJE Welfare RSS</title>
+        <item>
+          <title>PM-DAKSH Skill Grant</title>
+          <link>https://mosje.gov.in/pm-daksh</link>
+          <guid>guid-pm-daksh-1</guid>
+          <description>Skill training &amp; stipend support</description>
+          <pubDate>Tue, 22 Dec 2026 02:00:00 GMT</pubDate>
+        </item>
+      </channel>
+    </rss>"""
+
+    atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>National Schemes Atom</title>
+      <entry>
+        <title>NSFDC Digital Artisan Credit</title>
+        <link rel="alternate" href="https://nsfdc.nic.in/digital-artisan" />
+        <id>urn:nsfdc:digital-artisan</id>
+        <summary>Equipment support for artisans</summary>
+        <updated>2026-12-22T02:00:00Z</updated>
+      </entry>
+    </feed>"""
+
+    rss_items = _extract_rss_or_atom_schemes(rss_xml, "https://mosje.gov.in/rss.xml")
+    assert len(rss_items) == 1
+    assert rss_items[0]["scheme_code"].startswith("RSS-")
+    assert rss_items[0]["title"] == "PM-DAKSH Skill Grant"
+    assert rss_items[0]["source_url"] == "https://mosje.gov.in/pm-daksh"
+    assert rss_items[0]["apex_corp"] == "mosje.gov.in"
+    assert "Published: Tue, 22 Dec 2026" in rss_items[0]["description"]
+
+    atom_items = _extract_rss_or_atom_schemes(atom_xml, "https://nsfdc.nic.in/atom.xml")
+    assert len(atom_items) == 1
+    assert atom_items[0]["scheme_code"].startswith("RSS-")
+    assert atom_items[0]["title"] == "NSFDC Digital Artisan Credit"
+    assert atom_items[0]["source_url"] == "https://nsfdc.nic.in/digital-artisan"
+
+    # Verify fetch_external_schemes handles XML via httpx MockTransport
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".xml"):
+            return httpx.Response(200, text=rss_xml, headers={"content-type": "application/rss+xml"})
+        return httpx.Response(200, json=[{"scheme_code": "JSON_01", "title": "JSON Scheme"}])
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+
+    class PatchedClient(orig_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
+
+    with patch("app.services.scheme_sync.httpx.AsyncClient", PatchedClient):
+        fetched_xml = asyncio.run(fetch_external_schemes("https://mosje.gov.in/feed.xml"))
+        fetched_json = asyncio.run(fetch_external_schemes("https://mosje.gov.in/feed.json"))
+
+    assert len(fetched_xml) == 1 and fetched_xml[0]["title"] == "PM-DAKSH Skill Grant"
+    assert len(fetched_json) == 1 and fetched_json[0]["scheme_code"] == "JSON_01"
+
+
+def test_multi_url_partial_success_sync(db_session, monkeypatch):
+    monkeypatch.setenv("EXTERNAL_SCHEMES_API_URLS", "https://broken.gov.in/rss.xml,https://good.gov.in/feed.json")
+    monkeypatch.delenv("EXTERNAL_SCHEMES_API_URL", raising=False)
+
+    async def fake_fetch(url: str, timeout_seconds: float = 15.0):
+        if "broken" in url:
+            raise httpx.ReadTimeout("Feed timed out")
+        return [
+            {
+                "scheme_code": "MULTI_OK_1",
+                "title": "Surviving Multi-Feed Scheme",
+                "state": "AP",
+                "caste_category": "SC",
+                "sector": "MICRO",
+                "max_loan_amount": 150000.0,
+                "interest_rate": 5.0,
+            }
+        ]
+
+    with patch("app.services.scheme_sync.fetch_external_schemes", side_effect=fake_fetch):
+        res = asyncio.run(run_scheme_sync(db=db_session))
+
+    assert res["success"] is True
+    assert res["status"] == "synced"
+    assert res["source"] == "https://good.gov.in/feed.json"
+    assert res["inserted"] == 1
+    assert res["total_in_db"] == 1
+    assert "broken.gov.in" in (res["error"] or "")
