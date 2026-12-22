@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -25,10 +25,13 @@ import {
   RotateCcw,
   FileText,
   ListChecks,
-  X
+  X,
+  Database,
+  Loader2
 } from "lucide-react";
 import { useLanguage } from "@/context/LanguageContext";
-import { ALL_STATUTORY_SCHEMES, StatutoryScheme, getSchemeRequirements } from "@/lib/schemes_db";
+import { fetchPaginatedSchemes, SchemeDirectoryItem } from "@/lib/api";
+import { StatutoryScheme, getSchemeRequirements } from "@/lib/schemes_db";
 
 const CATEGORY_TABS = [
   { id: "ALL", label: "All Schemes", icon: "🌐" },
@@ -87,7 +90,14 @@ const STATE_OPTIONS = [
   { code: "AR", name: "Arunachal Pradesh (ARSCDC)" },
   { code: "SK", name: "Sikkim (SSCDC)" },
   { code: "GA", name: "Goa (GSCDC)" },
-  { code: "PY", name: "Puducherry (PSCDC)" }
+  { code: "PY", name: "Puducherry (PSCDC)" },
+  { code: "JK", name: "Jammu & Kashmir (JKSCSTDFC)" },
+  { code: "LA", name: "Ladakh (LADCDC)" },
+  { code: "CH", name: "Chandigarh (CSCFC)" },
+  { code: "DN", name: "Dadra & Nagar Haveli (DNHWelfare)" },
+  { code: "DD", name: "Daman & Diu (DDWelfare)" },
+  { code: "AN", name: "Andaman & Nicobar (ANIWelfare)" },
+  { code: "LD", name: "Lakshadweep (LDWelfare)" }
 ];
 
 const ITEMS_PER_PAGE = 12;
@@ -97,6 +107,7 @@ export default function SchemesPage() {
   const { t } = useLanguage();
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
   const [selectedCaste, setSelectedCaste] = useState("ALL");
   const [selectedState, setSelectedState] = useState("ALL");
@@ -105,6 +116,13 @@ export default function SchemesPage() {
   const [flippedCards, setFlippedCards] = useState<Record<string, boolean>>({});
   const [selectedSchemeModal, setSelectedSchemeModal] = useState<StatutoryScheme | null>(null);
 
+  const [paginatedSchemes, setPaginatedSchemes] = useState<SchemeDirectoryItem[]>([]);
+  const [totalMatching, setTotalMatching] = useState<number>(0);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [catalogTotal, setCatalogTotal] = useState<number>(5050);
+  const [dataSource, setDataSource] = useState<"postgresql" | "fallback_memory" | "static_fallback">("postgresql");
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+
   const toggleCardFlip = (schemeId: string) => {
     setFlippedCards((prev) => ({
       ...prev,
@@ -112,56 +130,53 @@ export default function SchemesPage() {
     }));
   };
 
-  // Filtered list computed via memoization for high performance
-  const filteredSchemes = useMemo(() => {
-    return ALL_STATUTORY_SCHEMES.filter((scheme) => {
-      // 1. State filter
-      if (selectedState !== "ALL") {
-        if (scheme.targetStateCode && scheme.targetStateCode !== "ALL" && scheme.targetStateCode !== selectedState) {
-          return false;
-        }
-      }
+  // Debounce keyword input before querying PostgreSQL API
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery);
+      setCurrentPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
-      // 2. Sector/Category filter
-      if (selectedCategory !== "ALL") {
-        if (scheme.code.toUpperCase() !== selectedCategory.toUpperCase()) {
-          return false;
-        }
-      }
+  // Fetch paginated schemes from GET /api/v1/financial/schemes (with seamless fallback to schemes_db.ts)
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    setIsLoading(true);
 
-      // 3. Caste / Affirmative Group filter
-      if (selectedCaste !== "ALL") {
-        if (scheme.targetCaste && scheme.targetCaste !== "ALL" && scheme.targetCaste !== selectedCaste) {
-          return false;
-        }
-      }
+    fetchPaginatedSchemes(
+      {
+        state: selectedState,
+        caste_category: selectedCaste,
+        sector: selectedCategory,
+        keyword: debouncedSearch,
+        page: currentPage,
+        limit: ITEMS_PER_PAGE
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (!active) return;
+        setPaginatedSchemes(res.items);
+        setTotalMatching(res.total);
+        setTotalPages(res.total_pages || 1);
+        setCatalogTotal(res.catalog_total || res.total);
+        setDataSource(res.source);
+      })
+      .catch((err: any) => {
+        if (!active || controller.signal.aborted) return;
+        console.warn("Schemes directory fetch interrupted:", err);
+      })
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
 
-      // 4. Search query filter
-      if (searchQuery.trim() !== "") {
-        const q = searchQuery.toLowerCase().trim();
-        const matchName = scheme.name.toLowerCase().includes(q);
-        const matchSector = scheme.sector.toLowerCase().includes(q);
-        const matchId = scheme.id.toLowerCase().includes(q);
-        const matchDesc = scheme.description.toLowerCase().includes(q);
-        if (!matchName && !matchSector && !matchId && !matchDesc) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-  }, [searchQuery, selectedCategory, selectedCaste, selectedState]);
-
-  // Reset page when filters change
-  React.useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, selectedCategory, selectedCaste, selectedState]);
-
-  const totalPages = Math.ceil(filteredSchemes.length / ITEMS_PER_PAGE) || 1;
-  const paginatedSchemes = useMemo(() => {
-    const start = (currentPage - 1) * ITEMS_PER_PAGE;
-    return filteredSchemes.slice(start, start + ITEMS_PER_PAGE);
-  }, [filteredSchemes, currentPage]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [debouncedSearch, selectedCategory, selectedCaste, selectedState, currentPage]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 space-y-8 animate-fadeIn">
@@ -182,11 +197,21 @@ export default function SchemesPage() {
         </button>
 
         <div className="flex items-center space-x-2">
+          <span
+            className={`hidden md:inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+              dataSource === "postgresql"
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : "bg-amber-50 text-amber-800 border-amber-200"
+            }`}
+          >
+            <Database className="w-3 h-3" />
+            <span>{dataSource === "postgresql" ? "Live PostgreSQL Sync" : "Offline Catalog Fallback"}</span>
+          </span>
           <span className="text-xs font-bold text-slate-500 uppercase tracking-wider hidden sm:inline">
             {t("schemes.catalogSize") || "Catalog Size:"}
           </span>
           <span className="px-3 py-1 rounded-full bg-gov-navy text-white text-xs font-extrabold shadow-sm">
-            {ALL_STATUTORY_SCHEMES.length} {t("schemes.activeSchemes") || "Active Schemes"}
+            {catalogTotal} {t("schemes.activeSchemes") || "Active Schemes"}
           </span>
         </div>
       </div>
@@ -222,7 +247,7 @@ export default function SchemesPage() {
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
             <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/10">
-              <div className="text-lg sm:text-xl font-black text-white">{ALL_STATUTORY_SCHEMES.length}+ {t("schemes.totalPrograms") || "Programs"}</div>
+              <div className="text-lg sm:text-xl font-black text-white">{catalogTotal}+ {t("schemes.totalPrograms") || "Programs"}</div>
               <div className="text-[10px] text-slate-300 uppercase font-bold">{t("schemes.totalSchemes") || "Total Schemes"}</div>
             </div>
             <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/10">
@@ -292,7 +317,10 @@ export default function SchemesPage() {
             <MapPin className="w-4 h-4 text-gov-saffron shrink-0" />
             <select
               value={selectedState}
-              onChange={(e) => setSelectedState(e.target.value)}
+              onChange={(e) => {
+                setSelectedState(e.target.value);
+                setCurrentPage(1);
+              }}
               aria-label="Filter schemes by state or union territory"
               className="bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:ring-2 focus:ring-gov-navy focus:outline-none cursor-pointer"
             >
@@ -340,7 +368,10 @@ export default function SchemesPage() {
             {CASTE_FILTER_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
-                onClick={() => setSelectedCaste(opt.id)}
+                onClick={() => {
+                  setSelectedCaste(opt.id);
+                  setCurrentPage(1);
+                }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold whitespace-nowrap transition-all flex items-center space-x-1.5 cursor-pointer ${
                   selectedCaste === opt.id
                     ? "bg-gov-saffron text-slate-950 font-black shadow-sm"
@@ -366,7 +397,10 @@ export default function SchemesPage() {
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setSelectedCategory(tab.id)}
+                  onClick={() => {
+                    setSelectedCategory(tab.id);
+                    setCurrentPage(1);
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all flex items-center space-x-1.5 cursor-pointer ${
                     selectedCategory === tab.id
                       ? "bg-[#002147] text-white shadow-md"
@@ -384,7 +418,7 @@ export default function SchemesPage() {
         {/* Results Counter Summary */}
         <div className="flex justify-between items-center text-xs font-bold text-slate-500 border-t border-slate-100 pt-3">
           <span>
-            {t("schemes.found")} <strong className="text-slate-900 font-extrabold">{filteredSchemes.length}</strong> {t("schemes.matchingSchemes")}
+            {t("schemes.found")} <strong className="text-slate-900 font-extrabold">{totalMatching}</strong> {t("schemes.matchingSchemes")}
             {selectedCaste !== "ALL" && ` • ${selectedCaste}`}
             {selectedState !== "ALL" && ` ${t("schemes.inState")} ${selectedState}`}
             {selectedCategory !== "ALL" && ` ${t("schemes.underCat")} ${t(`schemes.categories.${selectedCategory}`) || selectedCategory}`}
@@ -396,7 +430,12 @@ export default function SchemesPage() {
       </div>
 
       {/* Main Content Area */}
-      {filteredSchemes.length === 0 ? (
+      {isLoading ? (
+        <div className="bg-white p-12 rounded-2xl border border-slate-200 text-center space-y-3">
+          <Loader2 className="w-8 h-8 text-gov-navy animate-spin mx-auto" />
+          <p className="text-xs font-bold text-slate-600">Loading statutory schemes from PostgreSQL directory...</p>
+        </div>
+      ) : paginatedSchemes.length === 0 ? (
         <div className="bg-white p-12 rounded-2xl border border-slate-200 text-center space-y-4">
           <Layers className="w-12 h-12 text-slate-300 mx-auto" />
           <div className="space-y-1">
@@ -408,9 +447,11 @@ export default function SchemesPage() {
           <button
             onClick={() => {
               setSearchQuery("");
+              setDebouncedSearch("");
               setSelectedCategory("ALL");
               setSelectedCaste("ALL");
               setSelectedState("ALL");
+              setCurrentPage(1);
             }}
             className="px-4 py-2 bg-gov-navy text-white text-xs font-bold rounded-xl hover:bg-gov-navy/90 transition-all cursor-pointer"
           >

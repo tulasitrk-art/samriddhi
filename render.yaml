@@ -15,6 +15,34 @@ services:
         value: production
       - key: SECRET_KEY
         generateValue: true
+      - key: ADMIN_SYNC_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: EXTERNAL_SCHEMES_API_URL
+        sync: false
+      - key: ENABLE_SCHEME_SCHEDULER
+        value: "true"
+
+  # Daily Scheme Sync Cron Job (20:30 UTC = 02:00 AM IST daily)
+  - type: cron
+    name: samriddhi-scheme-sync-cron
+    runtime: python
+    rootDir: backend
+    plan: starter
+    region: oregon
+    schedule: "30 20 * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.services.scheme_sync
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: EXTERNAL_SCHEMES_API_URL
+        sync: false
 
   # Next.js 14 Frontend
   - type: web

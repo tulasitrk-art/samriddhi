@@ -149,3 +149,53 @@ class ApplicationResponse(BaseModel):
 class StatusUpdateRequest(BaseModel):
     new_status: ApplicationStatus
     officer_notes: Optional[str] = None
+
+
+# --- Dynamic Schemes Directory & Sync Schemas ---
+class SchemeItemResponse(BaseModel):
+    id: Optional[int] = None
+    scheme_code: str
+    title: str
+    state: str = "ALL"
+    caste_category: str = "ALL"
+    sector: str = "MICRO"
+    max_loan_amount: float
+    interest_rate: float
+    income_limit: float = 500000.0
+    source_url: Optional[str] = None
+    source_hash: str
+    status: str = "active"
+    synced_at: Optional[str] = None
+    interest_rate_male: float = 6.5
+    govt_share_percent: float = 90.0
+    beneficiary_margin_percent: float = 10.0
+    moratorium_months: int = 3
+    max_tenure_years: int = 3
+    apex_corp: Optional[str] = "SAMRIDDHI"
+    description: Optional[str] = ""
+    eligibility_criteria: Optional[str] = ""
+    icon: str = "✨"
+
+
+class PaginatedSchemesResponse(BaseModel):
+    items: List[SchemeItemResponse]
+    total: int
+    page: int
+    limit: int
+    total_pages: int
+    catalog_total: int
+    source: str = "postgresql"
+
+
+class SyncSchemesResponse(BaseModel):
+    success: bool
+    status: str
+    source: str
+    fetched: int
+    inserted: int
+    updated: int
+    skipped_unchanged: int
+    total_in_db: int
+    snapshot_preserved: bool = True
+    synced_at: str
+    error: Optional[str] = None

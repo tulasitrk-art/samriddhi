@@ -23,7 +23,7 @@ class Application(Base):
     gender = Column(SQLEnum(UserGender), nullable=False)
     annual_income = Column(Numeric(12, 2), nullable=False)
     project_cost = Column(Numeric(14, 2), nullable=False)
-    scheme_id = Column(String(64), ForeignKey("schemes.scheme_id"), nullable=True)
+    scheme_id = Column(String(64), ForeignKey("schemes.scheme_code"), nullable=True)
     routed_partner_id = Column(Integer, ForeignKey("channel_partners.partner_id"), nullable=True)
     status = Column(SQLEnum(ApplicationStatus), default=ApplicationStatus.SUBMITTED)
     applicant_location = Column(Geometry('POINT', srid=4326), nullable=True)

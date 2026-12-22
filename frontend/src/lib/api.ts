@@ -1,4 +1,203 @@
+import type { StatutoryScheme } from "./schemes_db";
+
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:5000/api/v1";
+
+export interface SchemeDirectoryItem extends StatutoryScheme {
+  incomeLimit?: number;
+  sourceUrl?: string;
+  sourceHash?: string;
+  status?: string;
+  syncedAt?: string;
+}
+
+export interface FetchSchemesParams {
+  state?: string;
+  caste_category?: string;
+  sector?: string;
+  keyword?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface PaginatedSchemesResponse {
+  items: SchemeDirectoryItem[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+  catalog_total: number;
+  source: "postgresql" | "fallback_memory" | "static_fallback";
+}
+
+function mapApiSchemeToDirectoryItem(raw: any): SchemeDirectoryItem {
+  const sector = raw.sector || raw.category || "MICRO";
+  const maxCost = Number(raw.max_loan_amount ?? raw.max_project_cost ?? raw.maxCost ?? 140000);
+  const interestFemale = Number(raw.interest_rate ?? raw.interest_rate_female ?? raw.interestFemale ?? 5.5);
+  const interestMale = Number(raw.interest_rate_male ?? raw.interestMale ?? interestFemale);
+  const govtShare = Number(raw.govt_share_percent ?? raw.govtSharePercent ?? 90);
+  const marginPct = Number(raw.beneficiary_margin_percent ?? raw.marginPercent ?? Math.max(0, 100 - govtShare));
+  const targetCaste = raw.caste_category || raw.target_caste || raw.targetCaste || "SC";
+  const incomeLimit = raw.income_limit !== undefined ? Number(raw.income_limit) : undefined;
+
+  return {
+    id: raw.scheme_code || raw.scheme_id || raw.id,
+    name: raw.title || raw.scheme_name || raw.name,
+    code: sector,
+    sector,
+    maxCost,
+    govtSharePercent: govtShare,
+    marginPercent: marginPct,
+    interestFemale,
+    interestMale,
+    moratoriumMonths: Number(raw.moratorium_months ?? raw.moratoriumMonths ?? 3),
+    repaymentYears: Number(raw.max_tenure_years ?? raw.repaymentYears ?? 3),
+    description: raw.description || "",
+    eligibilityCriteria:
+      raw.eligibility_criteria ||
+      raw.eligibilityCriteria ||
+      `${targetCaste} Beneficiary${incomeLimit ? `, Annual Family Income ≤ ₹ ${incomeLimit.toLocaleString("en-IN")}` : ""}`,
+    targetStateCode: raw.state || raw.state_code || raw.targetStateCode || "ALL",
+    targetCaste,
+    apexCorp: raw.apex_corp || raw.apexCorp || "SAMRIDDHI",
+    icon: raw.icon || "✨",
+    incomeLimit,
+    sourceUrl: raw.source_url,
+    sourceHash: raw.source_hash,
+    status: raw.status,
+    syncedAt: raw.synced_at,
+  };
+}
+
+async function filterStaticSchemesFallback(params: FetchSchemesParams): Promise<PaginatedSchemesResponse> {
+  const { ALL_STATUTORY_SCHEMES } = await import("./schemes_db");
+  const page = Math.max(1, params.page || 1);
+  const limit = Math.max(1, params.limit || 12);
+  const stateFilter = (params.state || "ALL").toUpperCase();
+  const casteFilter = (params.caste_category || "ALL").toUpperCase();
+  const sectorFilter = (params.sector || "ALL").toUpperCase();
+  const keywordFilter = (params.keyword || "").trim().toLowerCase();
+
+  const filtered = ALL_STATUTORY_SCHEMES.filter((scheme) => {
+    if (stateFilter !== "ALL") {
+      if (scheme.targetStateCode && scheme.targetStateCode !== "ALL" && scheme.targetStateCode !== stateFilter) {
+        return false;
+      }
+    }
+
+    if (sectorFilter !== "ALL") {
+      if (scheme.code.toUpperCase() !== sectorFilter) {
+        return false;
+      }
+    }
+
+    if (casteFilter !== "ALL") {
+      const target = (scheme.targetCaste || "ALL").toUpperCase();
+      if (casteFilter === "MINORITY") {
+        if (!target.startsWith("MIN_") && target !== "ALL") {
+          return false;
+        }
+      } else if (target !== "ALL" && target !== casteFilter) {
+        return false;
+      }
+    }
+
+    if (keywordFilter !== "") {
+      const matchName = scheme.name.toLowerCase().includes(keywordFilter);
+      const matchSector = scheme.sector.toLowerCase().includes(keywordFilter);
+      const matchId = scheme.id.toLowerCase().includes(keywordFilter);
+      const matchDesc = scheme.description.toLowerCase().includes(keywordFilter);
+      const matchApex = (scheme.apexCorp || "").toLowerCase().includes(keywordFilter);
+      if (!matchName && !matchSector && !matchId && !matchDesc && !matchApex) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  const total = filtered.length;
+  const total_pages = Math.max(1, Math.ceil(total / limit));
+  const start = (page - 1) * limit;
+
+  return {
+    items: filtered.slice(start, start + limit),
+    total,
+    page,
+    limit,
+    total_pages,
+    catalog_total: ALL_STATUTORY_SCHEMES.length,
+    source: "static_fallback",
+  };
+}
+
+export async function fetchPaginatedSchemes(
+  params: FetchSchemesParams = {},
+  externalSignal?: AbortSignal
+): Promise<PaginatedSchemesResponse> {
+  const page = Math.max(1, params.page || 1);
+  const limit = Math.max(1, params.limit || 12);
+
+  const query = new URLSearchParams();
+  query.set("page", String(page));
+  query.set("limit", String(limit));
+  if (params.state && params.state !== "ALL") query.set("state", params.state);
+  if (params.caste_category && params.caste_category !== "ALL") query.set("caste_category", params.caste_category);
+  if (params.sector && params.sector !== "ALL") query.set("sector", params.sector);
+  if (params.keyword && params.keyword.trim() !== "") query.set("keyword", params.keyword.trim());
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    const res = await fetch(`${API_BASE_URL}/financial/schemes?${query.toString()}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Schemes API returned HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data)) {
+      const total = data.length;
+      return {
+        items: data.map(mapApiSchemeToDirectoryItem),
+        total,
+        page,
+        limit,
+        total_pages: Math.max(1, Math.ceil(total / limit)),
+        catalog_total: total,
+        source: "postgresql",
+      };
+    }
+
+    const items = Array.isArray(data.items) ? data.items.map(mapApiSchemeToDirectoryItem) : [];
+    const total = Number(data.total ?? items.length);
+    return {
+      items,
+      total,
+      page: Number(data.page ?? page),
+      limit: Number(data.limit ?? limit),
+      total_pages: Number(data.total_pages ?? Math.max(1, Math.ceil(total / limit))),
+      catalog_total: Number(data.catalog_total ?? total),
+      source: data.source === "fallback_memory" ? "fallback_memory" : "postgresql",
+    };
+  } catch (err: any) {
+    if (externalSignal?.aborted) {
+      throw err;
+    }
+    console.warn("Schemes API unreachable; falling back to local schemes_db.ts catalog.");
+    return filterStaticSchemesFallback(params);
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
 
 export interface FinancialCalculationRequest {
   project_cost: number;
