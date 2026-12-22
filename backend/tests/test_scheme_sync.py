@@ -5,11 +5,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.session import get_db
+from app.db.session import get_db, init_database
 from app.main import app
 from app.models.scheme import Scheme
 from app.services.mock_schemes_feed import get_mock_schemes_feed
@@ -234,3 +234,39 @@ def test_scheduler_next_0200_ist_calculation():
 
     after = datetime(2026, 12, 22, 2, 5, tzinfo=IST_TIMEZONE)
     assert next_0200_ist_run(after) == datetime(2026, 12, 23, 2, 0, tzinfo=IST_TIMEZONE)
+
+
+def test_init_database_creates_schemes_table_and_indexes_idempotently():
+    sqlite_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    try:
+        init_database(target_engine=sqlite_engine)
+        init_database(target_engine=sqlite_engine)  # Idempotent second call
+
+        inspector = inspect(sqlite_engine)
+        assert "schemes" in inspector.get_table_names()
+        idx_names = {idx["name"] for idx in inspector.get_indexes("schemes")}
+        assert {
+            "idx_schemes_state",
+            "idx_schemes_caste_category",
+            "idx_schemes_sector",
+            "idx_schemes_income_limit",
+        }.issubset(idx_names)
+    finally:
+        sqlite_engine.dispose()
+
+
+def test_lifespan_calls_init_database_before_scheduler(monkeypatch):
+    call_order = []
+    monkeypatch.setattr("app.main.init_database", lambda: call_order.append("init_database"))
+    monkeypatch.setattr("app.main.start_scheme_scheduler", lambda: call_order.append("start_scheme_scheduler"))
+    monkeypatch.setattr("app.main.stop_scheme_scheduler", lambda: call_order.append("stop_scheme_scheduler"))
+
+    with TestClient(app) as client:
+        resp = client.get("/")
+        assert resp.status_code == 200
+
+    assert call_order == ["init_database", "start_scheme_scheduler", "stop_scheme_scheduler"]

@@ -418,6 +418,9 @@ async def run_scheme_sync(
             normalize_scheme(item, default_source_url=configured_url or DEFAULT_SOURCE_URL)
             for item in raw_schemes
         ]
+        bind = session.get_bind()
+        if bind is not None:
+            Scheme.__table__.create(bind=bind, checkfirst=True)
         stats = upsert_schemes(session, normalized_rows)
 
         logger.info(

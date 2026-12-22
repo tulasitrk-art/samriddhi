@@ -5,11 +5,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.db.session import init_database
 from app.services.scheduler import start_scheme_scheduler, stop_scheme_scheduler
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    init_database()
     start_scheme_scheduler()
     try:
         yield
