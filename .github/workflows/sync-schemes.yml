@@ -1,0 +1,18 @@
+name: Daily Scheme Sync (2:00 AM IST)
+
+on:
+  schedule:
+    - cron: "30 20 * * *"   # 20:30 UTC = 02:00 AM IST
+  workflow_dispatch:        # Manual Run button kosam
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Samriddhi scheme sync
+        env:
+          SYNC_KEY: ${{ secrets.SAMRIDDHI_ADMIN_SYNC_KEY }}
+        run: |
+          curl --fail --show-error --silent -X POST \
+            "https://samriddhi-vnk3.onrender.com/api/v1/admin/sync-schemes" \
+            -H "X-Admin-Sync-Key: ${SYNC_KEY}"
